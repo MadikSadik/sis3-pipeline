@@ -217,6 +217,7 @@ Resources:
   TaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Properties:
+      Family: !Sub "sis3-${Env}-web" 
       RequiresCompatibilities: [FARGATE]
       NetworkMode: awsvpc
       Cpu: "512"
