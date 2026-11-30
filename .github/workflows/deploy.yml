@@ -31,7 +31,7 @@ jobs:
 
       - name: Build the image and test it locally
         run: |
-          docker build -t site:test site
+          docker build -t site:test web
           docker run -d --name site -p 8080:8080 site:test
           sleep 3
           curl -fsS http://localhost:8080/health
