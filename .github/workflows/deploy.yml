@@ -1,0 +1,81 @@
+# Practice 7 - build, test and deploy SIS 3 on every push to main.
+# No AWS keys are stored anywhere: GitHub logs in to AWS with OIDC.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}            # also lets you start a run by hand from the Actions tab
+
+permissions:
+  id-token: write                  # required for OIDC (GitHub signs a token for AWS)
+  contents: read                   # required for checkout
+
+env:
+  AWS_REGION: eu-north-1
+  STACK: sis3-dev
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production        # the token's sub ends with :environment:production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ── 1. TEST: runs before any AWS credentials exist ──
+      - name: Lint CloudFormation templates
+        run: |
+          pip install --quiet cfn-lint
+          cfn-lint ecr.yaml app.yaml
+
+      - name: Build the image and test it locally
+        run: |
+          docker build -t site:test site
+          docker run -d --name site -p 8080:8080 site:test
+          sleep 3
+          curl -fsS http://localhost:8080/health
+
+      # ── 2. LOG IN TO AWS with OIDC (temporary keys, 1 hour) ──
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ── 3. ECR repository (creates it on the first run, no-op afterwards) ──
+      - name: Deploy ECR stack
+        run: |
+          aws cloudformation deploy --stack-name "$STACK-ecr" --template-file ecr.yaml \
+            --role-arn "${{ vars.CFN_ROLE_ARN }}" --no-fail-on-empty-changeset
+          REPO=$(aws cloudformation describe-stacks --stack-name "$STACK-ecr" \
+            --query "Stacks[0].Outputs[?OutputKey=='RepoUri'].OutputValue" --output text)
+          echo "REPO=$REPO" >> "$GITHUB_ENV"
+
+      # ── 4. PUSH: tag = full commit SHA, never latest ──
+      - name: Push image tagged with the commit SHA
+        run: |
+          aws ecr get-login-password | docker login -u AWS --password-stdin "${REPO%%/*}"
+          if aws ecr describe-images --repository-name "${REPO#*/}" \
+               --image-ids imageTag="$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "Image $GITHUB_SHA already in ECR (tags are immutable) - skipping push"
+          else
+            docker tag site:test "$REPO:$GITHUB_SHA"
+            docker push "$REPO:$GITHUB_SHA"
+          fi
+
+      # ── 5. DEPLOY: same template as SIS 3, only the image changes ──
+      - name: Deploy app stack with the new image
+        run: |
+          aws cloudformation deploy --stack-name "$STACK" --template-file app.yaml \
+            --role-arn "${{ vars.CFN_ROLE_ARN }}" --capabilities CAPABILITY_IAM \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides Env=dev ImageUri="$REPO:$GITHUB_SHA"
+
+      # ── 6. VERIFY: a green build that serves 502 is not green ──
+      - name: Smoke test the live website
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name "$STACK" \
+            --query "Stacks[0].Outputs[?OutputKey=='WebsiteUrl'].OutputValue" --output text)
+          echo "Website: $URL"
+          curl -fsS --retry 6 --retry-delay 10 --retry-all-errors "$URL/health"

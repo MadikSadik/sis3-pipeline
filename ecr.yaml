@@ -1,0 +1,32 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SIS 3 - ECR repository for the website image (deployed before app.yaml)
+
+Resources:
+  Repo:
+    Type: AWS::ECR::Repository
+    Properties:
+      ImageTagMutability: IMMUTABLE        # a tag can never be overwritten
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EmptyOnDelete: true                  # delete-stack also removes the images
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep only the 5 newest images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 5
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+
+Outputs:
+  RepoUri:
+    Description: Push images here
+    Value: !GetAtt Repo.RepositoryUri
